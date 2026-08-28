@@ -16,7 +16,8 @@ usage() {
     '  --profile NAME        quick, standard, or deep (default: standard)' \
     '  --save-bodies         Save HTTP response bodies' \
     '  --scan-resolved-ips   Allow port scans of vetted resolved IPs' \
-    '  --api-surface         Collect and verify in-scope API route candidates' \
+    '  --api-surface         Collect and verify exact-domain API route candidates' \
+    '  --api-include-subdomains  Include vetted subdomains in API route discovery' \
     '  --help                Show this help text'
 }
 
@@ -33,6 +34,7 @@ profile='standard'
 save_bodies=false
 scan_resolved_ips=false
 api_surface=false
+api_include_subdomains=false
 domain=''
 domain_seen=false
 
@@ -80,6 +82,10 @@ while [[ $# -gt 0 ]]; do
       api_surface=true
       shift
       ;;
+    --api-include-subdomains)
+      api_include_subdomains=true
+      shift
+      ;;
     --*)
       invalid "unknown option: $1"
       ;;
@@ -95,6 +101,9 @@ done
 valid_domain "$domain" || invalid 'DOMAIN must be a valid ASCII DNS name'
 configure_nuclei_profile "$profile" web || invalid '--profile must be quick, standard, or deep'
 configure_nuclei_profile "$profile" api || invalid '--profile must be quick, standard, or deep'
+if [[ $api_include_subdomains == true && $api_surface != true ]]; then
+  invalid '--api-include-subdomains requires --api-surface'
+fi
 
 if [[ $yes != true ]]; then
   printf 'Proceed with bbscan for %s? [y/N] ' "$domain" >&2
@@ -106,6 +115,12 @@ fi
 required_commands=(subfinder curl naabu nuclei jq getent sha256sum python3)
 if [[ $api_surface == true ]]; then
   required_commands+=(katana gau)
+fi
+
+api_scope='not-requested'
+if [[ $api_surface == true ]]; then
+  api_scope='exact-domain'
+  [[ $api_include_subdomains == true ]] && api_scope='domain-and-subdomains'
 fi
 for required_command in "${required_commands[@]}"; do
   command -v "$required_command" >/dev/null 2>&1 || invalid "required command not found: $required_command"
@@ -165,7 +180,9 @@ if ! jq -n \
   --arg katana "$katana_version" \
   --arg gau "$gau_version" \
   --argjson api_surface "$api_surface" \
-  '{domain: $domain, start_time: $start_time, ports: $ports, profile: $profile, save_bodies: $save_bodies, scan_resolved_ips: $scan_resolved_ips, authorized: $authorized, versions: {subfinder: $subfinder, curl: $curl, naabu: $naabu, nuclei: $nuclei}, api_surface: {enabled: $api_surface, versions: {katana: $katana, gau: $gau}}}' >"$metadata_file"; then
+  --arg scope "$api_scope" \
+  --argjson api_include_subdomains "$api_include_subdomains" \
+  '{domain: $domain, start_time: $start_time, ports: $ports, profile: $profile, save_bodies: $save_bodies, scan_resolved_ips: $scan_resolved_ips, authorized: $authorized, versions: {subfinder: $subfinder, curl: $curl, naabu: $naabu, nuclei: $nuclei}, api_surface: {enabled: $api_surface, scope: $scope, include_subdomains: $api_include_subdomains, versions: {katana: $katana, gau: $gau}}}' >"$metadata_file"; then
   printf 'bbscan: failed to write metadata\n' >&2
   exit 1
 fi
@@ -442,7 +459,7 @@ fi
 
 if [[ $api_surface == true ]]; then
   printf '[api] Collecting and verifying API route candidates\n'
-  if ! run_api_surface "$domain" "$run_dir" "$live_file" "$api_swagger_template" "$profile"; then
+  if ! run_api_surface "$domain" "$run_dir" "$live_file" "$api_swagger_template" "$profile" "$api_include_subdomains"; then
     scan_errors=1
   fi
   if ! api_update_json_file "$metadata_file" "$api_surface_state_json"; then

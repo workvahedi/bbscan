@@ -11,13 +11,16 @@ gau="$tmpdir/gau.jsonl"
 swagger="$tmpdir/swagger.jsonl"
 candidates="$tmpdir/candidates.jsonl"
 excluded="$tmpdir/excluded.jsonl"
+included_candidates="$tmpdir/included-candidates.jsonl"
+included_excluded="$tmpdir/included-excluded.jsonl"
 
 printf '%s\n' \
-  '{"request":{"endpoint":"https://api.example.com/v1/users?page=1&token=secret","method":"GET"}}' \
-  '{"request":{"endpoint":"https://api.example.com/v1/users?page=2","method":"POST"}}' \
+  '{"request":{"endpoint":"https://example.com/v1/users?page=1&token=secret","method":"GET"}}' \
+  '{"request":{"endpoint":"https://example.com/v1/users?page=2","method":"POST"}}' \
   >"$katana"
 printf '%s\n' \
-  '{"url":"https://api.example.com/v1/users?page=3"}' \
+  '{"url":"https://example.com/v1/users?page=3"}' \
+  '{"url":"https://api.example.com/should-not-pass"}' \
   '{"url":"https://outside.example.net/api"}' \
   '{"url":"https://user:pass@api.example.com/private"}' \
   '{"url":"ftp://api.example.com/file"}' \
@@ -26,7 +29,7 @@ printf '%s\n' \
   '{"url":"https://api.example.com/%ZZ"}' \
   '{"url":"https://api.example.com:99999/bad-port"}' \
   >"$gau"
-printf '%s\n' '{"matched-at":"https://api.example.com/swagger.json"}' >"$swagger"
+printf '%s\n' '{"matched-at":"https://example.com/swagger.json"}' >"$swagger"
 
 python3 "$normalizer" \
   --domain example.com \
@@ -43,7 +46,7 @@ fi
 
 if ! jq -e -s '
   any(.[]
-    ; .url == "https://api.example.com/v1/users"
+    ; .url == "https://example.com/v1/users"
       and .query_parameters == ["page", "token"]
       and .sources == ["gau", "katana"]
       and .methods == ["GET", "POST"]
@@ -54,7 +57,7 @@ if ! jq -e -s '
 fi
 
 if ! jq -e -s '
-  any(.[]; .url == "https://api.example.com/swagger.json"
+  any(.[]; .url == "https://example.com/swagger.json"
           and .query_parameters == []
           and .sources == ["swagger"]
           and .methods == [])
@@ -77,6 +80,14 @@ done
 
 if ! jq -e -s '
   any(.[]; .source == "gau" and .reason == "out-of-scope"
+          and .url == "https://api.example.com/should-not-pass")
+' "$excluded" >/dev/null; then
+  printf 'FAIL: exact-domain mode accepted a subdomain candidate\n' >&2
+  exit 1
+fi
+
+if ! jq -e -s '
+  any(.[]; .source == "gau" and .reason == "out-of-scope"
           and .url == "https://outside.example.net/api"
           and (.raw_url_sha256 | type == "string" and length == 64))
 ' "$excluded" >/dev/null; then
@@ -85,6 +96,20 @@ if ! jq -e -s '
 fi
 if rg -q 'pass@|secret|page=' "$excluded"; then
   printf 'FAIL: exclusion records retained credentials or query values\n' >&2
+  exit 1
+fi
+
+python3 "$normalizer" \
+  --domain example.com \
+  --include-subdomains \
+  --katana "$katana" \
+  --gau "$gau" \
+  --swagger "$swagger" \
+  --output "$included_candidates" \
+  --excluded "$included_excluded"
+
+if ! jq -e -s 'any(.[]; .url == "https://api.example.com/should-not-pass")' "$included_candidates" >/dev/null; then
+  printf 'FAIL: subdomain opt-in did not retain a valid subdomain candidate\n' >&2
   exit 1
 fi
 

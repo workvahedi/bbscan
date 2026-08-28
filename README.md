@@ -33,7 +33,8 @@ Options:
   --profile NAME        quick, standard, or deep (default: standard)
   --save-bodies         Save HTTP response bodies
   --scan-resolved-ips   Allow port scans of vetted resolved IPs
-  --api-surface         Collect and verify in-scope API route candidates
+  --api-surface         Collect and verify exact-domain API route candidates
+  --api-include-subdomains  Include vetted subdomains in API route discovery
   --help                Show the help text
 ```
 
@@ -78,10 +79,16 @@ Run the bounded quick profile:
 bbscan --yes --profile quick example.com
 ```
 
-Collect static, in-scope API route evidence after confirming that bounded crawling and historical URL collection are permitted:
+Collect static API route evidence for the exact supplied domain after confirming that bounded crawling and historical URL collection are permitted:
 
 ```bash
 bbscan --yes --api-surface --profile quick example.com
+```
+
+To explicitly include vetted subdomains in API collection and verification:
+
+```bash
+bbscan --yes --api-surface --api-include-subdomains --profile quick example.com
 ```
 
 Run the slower full-port profile and opt in to scanning resolved IPs only when both are explicitly allowed:
@@ -107,10 +114,12 @@ The command prints the unique run directory at startup. Every invocation creates
 - Headless, code, DAST, file, workflow, raw-response saving, redirect-following, and template-download modes are not enabled.
 - Findings and Nuclei's native statistics remain visible in the terminal while artifacts are written.
 - `--save-bodies` downloads only already-accepted live URLs, pins the same vetted addresses, does not follow redirects, and limits each saved body to 256 KiB. A final `.body` is published atomically only after Curl and local truncation succeed.
-- `--api-surface` gives Katana only the already DNS-vetted `live-urls.txt` hosts, uses an exact vetted-host allowlist, excludes private IPs, and enables bounded static JavaScript/known-file discovery. It does not enable redirects, headless/XHR/form/login modes, or static crawling of newly discovered hosts. It also collects bounded gau historical URLs and performs one fixed-template Swagger/OpenAPI discovery pass.
-- API candidates are strict HTTP(S) URLs for the supplied apex or its subdomains. Userinfo, IP-literal hosts, malformed URLs, out-of-scope names, and invalid DNS answers are excluded. Query values are removed before candidates are verified or published.
+- `--api-surface` filters the already DNS-vetted `live-urls.txt` to the exact supplied domain before giving targets to Katana or the API-document Nuclei pass. It excludes private IPs and enables bounded static JavaScript/known-file discovery only for that host. It does not enable redirects, headless/XHR/form/login modes, or static crawling of newly discovered hosts. Its gau collection does not request subdomains.
+- API candidates are strict HTTP(S) URLs for the exact supplied domain. Subdomains, userinfo, IP-literal hosts, malformed URLs, out-of-scope names, and invalid DNS answers are excluded. Query values are removed before candidates are verified or published.
+- `--api-include-subdomains` requires `--api-surface`. It deliberately re-enables gau subdomain collection, uses all DNS-vetted in-scope URLs for Katana and API-document discovery, and accepts dot-subdomain candidates. It can produce a much larger serial verification workload.
 - API verification uses the same DNS-pinned, non-mutating Curl `HEAD` evidence contract. Successful `200`, `301`, `401`, `403`, and `405` responses are retained because authentication or unsupported-HEAD responses can still prove a route exists. Source-discovered POST, PUT, PATCH, and DELETE methods are recorded as metadata and are never replayed.
 - The API-document Nuclei pass omits raw request/response pairs from its finding artifacts. `--api-surface` does not enable LinkFinder, Kiterunner, ProjectDiscovery httpx, headless/XHR extraction, or route guessing. Those are separate authorization boundaries, not implied by `--yes`.
+- After collection and normalization, API mode prints a mid-run summary with the selected-scope target and candidate counts. In an interactive terminal, verification updates one progress bar; redirected output receives periodic plain-text progress lines instead.
 
 These controls reduce accidental scope expansion; they do not grant authorization or replace a program's rules.
 
@@ -143,6 +152,7 @@ Each run directory can contain:
 | `nuclei-service.jsonl` | Network-service Nuclei findings as JSONL. |
 | `nuclei-service-errors.log` | Network-service Nuclei error log. |
 | `nuclei-service-report.db/` | Network-service Nuclei report-database directory. |
+| `api-targets.txt` | DNS-vetted HTTP(S) URLs for the selected API scope, used by Katana and API-document discovery. |
 | `katana-raw.jsonl` | Raw bounded static-crawl and JavaScript-discovery evidence, created only with `--api-surface`. |
 | `gau-raw.jsonl` | Raw historical URL evidence, created only with `--api-surface`. |
 | `nuclei-api-discovery.*` | Fixed-template Swagger/OpenAPI discovery findings, errors, and report database. |
@@ -152,6 +162,6 @@ Each run directory can contain:
 | `api-probes.jsonl` | DNS-pinned Curl evidence for every verified API candidate. |
 | `api-live-urls.txt` | Sorted unique API routes proven by `200`, `301`, `401`, `403`, or `405` evidence. |
 | `api-headers/` | Response headers from API candidate probes. |
-| `summary.json` | Final counts, explicit port/web/service scan states, normalized process exit code, and nested API-mode stage/exit state. |
+| `summary.json` | Final counts, explicit port/web/service scan states, normalized process exit code, and nested API-mode scope, target/candidate counts, and stage/exit state. |
 
 If a scanner fails, `bbscan` retains completed artifacts, continues independent Nuclei passes where possible, writes `summary.json`, prints `bbscan: completed with scan errors`, and returns nonzero. A successful run prints `bbscan: complete` and returns zero.

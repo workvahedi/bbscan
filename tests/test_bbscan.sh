@@ -319,10 +319,10 @@ assert_probe_evidence_failure() {
   if ! grep -Fq -- "bbscan: probe evidence invalid for https://api.example.com: $reason" "$tmpdir/output"; then printf 'FAIL: %s evidence failure was not visible\n' "$mode" >&2; failures=$((failures + 1)); fi
 }
 expect_exit 0 --help
-for required_text in DOMAIN --yes --output --ports --all-ports --profile --save-bodies --scan-resolved-ips; do
+for required_text in DOMAIN --yes --output --ports --all-ports --profile --save-bodies --scan-resolved-ips --api-surface --api-include-subdomains; do
   if ! grep -Fq -- "$required_text" "$tmpdir/output"; then printf 'FAIL: help missing %s\n' "$required_text" >&2; failures=$((failures + 1)); fi
 done
-if [[ $(grep -c '^  --' "$tmpdir/output") -ne 9 ]]; then printf 'FAIL: help did not list exactly nine options\n' >&2; failures=$((failures + 1)); fi
+if [[ $(grep -c '^  --' "$tmpdir/output") -ne 10 ]]; then printf 'FAIL: help did not list exactly ten options\n' >&2; failures=$((failures + 1)); fi
 for invalid_domain in 'https://example.com' '127.0.0.1' '127.1' '0177.0.0.1' '1.2.3' '0x7f.0.0.1' '0x7f.0x0.0x0.0x1' 'example.com:443' '*.example.com' 'example.com/path' '.example.com' 'example.com.' 'example..com' '-example.com' 'example-.com' 'localhost' 'bad domain.com' ''; do
   expect_exit 2 --yes "$invalid_domain"
   assert_no_marker "$fake_log/subfinder-invoked"

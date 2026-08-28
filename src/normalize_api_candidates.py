@@ -95,7 +95,9 @@ def exclusion_record(source: str, reason: str, raw_value: str | None = None) -> 
     return record
 
 
-def normalized_candidate(raw_url: str, domain: str) -> tuple[dict[str, Any] | None, str | None]:
+def normalized_candidate(
+    raw_url: str, domain: str, include_subdomains: bool
+) -> tuple[dict[str, Any] | None, str | None]:
     if not raw_url.isascii() or any(character.isspace() or ord(character) < 32 for character in raw_url):
         return None, "invalid-url"
     if INVALID_PERCENT_ESCAPE.search(raw_url):
@@ -125,7 +127,7 @@ def normalized_candidate(raw_url: str, domain: str) -> tuple[dict[str, Any] | No
         return None, "ip-literal-not-allowed"
     if not is_ascii_dns_name(host):
         return None, "invalid-host"
-    if host != domain and not host.endswith("." + domain):
+    if host != domain and not (include_subdomains and host.endswith("." + domain)):
         return None, "out-of-scope"
     if port is not None and not 1 <= port <= 65535:
         return None, "invalid-port"
@@ -157,6 +159,7 @@ def collect_records(
     source: str,
     path: Path,
     domain: str,
+    include_subdomains: bool,
     candidates: dict[str, dict[str, Any]],
     exclusions: list[dict[str, str]],
 ) -> None:
@@ -176,7 +179,7 @@ def collect_records(
             if raw_url is None:
                 exclusions.append(exclusion_record(source, "missing-url"))
                 continue
-            normalized, reason = normalized_candidate(raw_url, domain)
+            normalized, reason = normalized_candidate(raw_url, domain, include_subdomains)
             if normalized is None:
                 exclusions.append(exclusion_record(source, reason or "invalid-url", raw_url))
                 continue
@@ -200,6 +203,7 @@ def collect_records(
 def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--domain", required=True)
+    parser.add_argument("--include-subdomains", action="store_true")
     parser.add_argument("--katana", required=True, type=Path)
     parser.add_argument("--gau", required=True, type=Path)
     parser.add_argument("--swagger", required=True, type=Path)
@@ -221,7 +225,9 @@ def main() -> int:
         ("gau", arguments.gau),
         ("swagger", arguments.swagger),
     ):
-        collect_records(source, path, arguments.domain, candidates, exclusions)
+        collect_records(
+            source, path, arguments.domain, arguments.include_subdomains, candidates, exclusions
+        )
 
     published_candidates = [
         {

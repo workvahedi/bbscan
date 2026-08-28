@@ -29,7 +29,8 @@ the behavior of existing invocations.
 bbscan [OPTIONS] DOMAIN
 
 Additional option:
-  --api-surface        Collect and verify in-scope API route candidates
+  --api-surface        Collect and verify exact-domain API route candidates
+  --api-include-subdomains  Include vetted subdomains in API route discovery
 ```
 
 Examples:
@@ -40,10 +41,15 @@ bbscan --yes --api-surface --profile quick --output "$HOME/bbscan-results" examp
 ```
 
 `--api-surface` is an explicit acknowledgement that bounded application
-crawling and historical-URL collection are permitted for the supplied domain
-scope. The command retains the normal confirmation prompt unless `--yes` is
+crawling and historical-URL collection are permitted for the exact supplied
+domain. The command retains the normal confirmation prompt unless `--yes` is
 given. Existing `bbscan --yes example.com` behavior remains unchanged and
 never invokes API-surface tools.
+
+`--api-include-subdomains` requires `--api-surface` and is a separate
+authorization acknowledgement for the supplied domain's DNS-vetted
+subdomains. It changes API scope to `domain-and-subdomains`, restores gau's
+subdomain collection, and can substantially increase serial verification time.
 
 The API mode requires `katana` and `gau` in addition to the normal `bbscan`
 dependencies. Dependency validation occurs before a run directory is created
@@ -61,11 +67,12 @@ separate and keeps each source file focused.
 ```text
 normal bbscan scope and DNS validation
   -> live-urls.txt
+  -> selected API targets
   -> Katana static crawl and JavaScript endpoint collection
   -> gau historical URL collection
   -> bounded Swagger/OpenAPI Nuclei discovery
   -> URL normalization and source-provenance merge
-  -> exact-scope DNS validation and pinned Curl HEAD verification
+  -> selected-scope DNS validation and pinned Curl HEAD verification
   -> API artifacts and additive metadata/summary state
 ```
 
@@ -76,23 +83,25 @@ domain value is evaluated as shell code.
 
 ### Katana static collection
 
-Katana receives only the existing DNS-vetted `live-urls.txt` start targets and
-uses that exact host set for both its URL crawl scope and hostname field scope.
-It excludes private IPs before fetching, so a newly discovered in-domain host
-is not a static crawl target. It uses static crawling and JavaScript endpoint
+By default, Katana receives only the DNS-vetted `live-urls.txt` entries whose
+hostname is exactly the supplied domain and uses that single host for both its
+URL crawl scope and hostname field scope. With `--api-include-subdomains`, it
+receives every DNS-vetted in-scope host. It excludes private IPs before
+fetching, so a newly discovered host is not a static crawl target. It uses static crawling and JavaScript endpoint
 extraction (`-jc`, `-jsl`, and known-file discovery), depth 3, bounded crawl
 duration, response size, pages per domain, concurrency, parallelism, retries,
 and request rate. Redirects, headless mode, XHR extraction, form filling,
 automatic login, raw response saving, and automatic update checks are disabled.
 
 Katana output is retained as JSONL evidence. Its output is not trusted as an
-authorization boundary: every candidate undergoes the normalizer's exact apex
-or dot-subdomain scope check before it can reach the verifier.
+authorization boundary: every candidate must have a hostname exactly matching
+the supplied domain, unless `--api-include-subdomains` was explicitly enabled.
 
 ### gau historical collection
 
-gau collects historical HTTP(S) URLs for the supplied domain and in-scope
-subdomains with bounded timeout, retry, and thread settings. Its raw output is
+gau collects historical HTTP(S) URLs for the supplied domain without its
+subdomain-expansion option by default, with bounded timeout, retry, and thread
+settings. `--api-include-subdomains` explicitly enables its subdomain option. Its raw output is
 kept separate from current-crawl output. A historical URL is evidence of past
 visibility, not proof that the route is live or currently in scope; it must
 pass the same parser, exact-host scope check, DNS validation, and pinned probe
@@ -103,7 +112,7 @@ as every other candidate.
 API-document discovery runs as its own bounded Nuclei pass using the installed
 signed Swagger template. It does not inherit the regular quick or standard
 severity filter, because the template is informational severity. The pass is
-limited to the existing `live-urls.txt` target list and uses the same
+limited to the selected API target list and uses the same
 non-intrusive Nuclei controls: no stdin, local-network access disabled, no
 redirects, no OAST, no unsigned templates, no automatic template updates, and
 bounded rate/concurrency/timeout/retries. Its results feed the candidate merge
@@ -117,7 +126,8 @@ record per normalized candidate. It:
 1. accepts only absolute HTTP or HTTPS URLs;
 2. rejects URL userinfo, malformed or out-of-range ports, IP-literal hosts,
    malformed percent encodings, and non-ASCII or otherwise invalid hostnames;
-3. requires the hostname to equal `DOMAIN` or end in `.` plus `DOMAIN`;
+3. requires the hostname to equal `DOMAIN` exactly, unless the explicit
+   subdomain option is enabled, in which case dot-subdomains are also allowed;
 4. strips fragments and canonicalizes the URL's scheme, host, and default
    ports;
 5. retains source names and any non-mutating request-method metadata; and
@@ -141,6 +151,7 @@ evidence. A discovered non-GET method is recorded only; it is never replayed.
 The feature adds the following artifacts only when `--api-surface` is used:
 
 ```text
+api-targets.txt
 katana-raw.jsonl
 gau-raw.jsonl
 nuclei-api-discovery.txt
@@ -162,7 +173,8 @@ authoritative record of every pinned probe. `api-live-urls.txt` contains only
 the accepted API-route evidence URLs.
 
 `metadata.json` and `summary.json` gain nested `api_surface` objects recording
-the selected mode, disabled higher-risk modes, tool versions, per-stage status,
+the selected `exact-domain` or `domain-and-subdomains` scope, disabled
+higher-risk modes, tool versions, per-stage status, target/candidate/route
 counts, and the normalized final API exit status. Existing JSON fields are
 neither renamed nor reinterpreted.
 
