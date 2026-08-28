@@ -1,0 +1,488 @@
+#!/usr/bin/env bash
+set -u
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/api_surface.sh"
+usage() {
+  printf '%s\n' \
+    'Usage: bbscan [OPTIONS] DOMAIN' \
+    '' \
+    'Scan a DNS DOMAIN after confirmation.' \
+    '' \
+    'Options:' \
+    '  --yes                 Skip the confirmation prompt' \
+    '  --output DIRECTORY    Write results to DIRECTORY' \
+    '  --ports 100|1000|full Select the port profile' \
+    '  --all-ports           Equivalent to --ports full' \
+    '  --profile NAME        quick, standard, or deep (default: standard)' \
+    '  --save-bodies         Save HTTP response bodies' \
+    '  --scan-resolved-ips   Allow port scans of vetted resolved IPs' \
+    '  --api-surface         Collect and verify in-scope API route candidates' \
+    '  --help                Show this help text'
+}
+
+invalid() {
+  printf 'bbscan: %s\n' "$1" >&2
+  exit 2
+}
+
+trap interrupted INT TERM
+yes=false
+output=''
+ports='1000'
+profile='standard'
+save_bodies=false
+scan_resolved_ips=false
+api_surface=false
+domain=''
+domain_seen=false
+
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --help)
+      usage
+      exit 0
+      ;;
+    --yes)
+      yes=true
+      shift
+      ;;
+    --output)
+      [[ $# -ge 2 && -n $2 ]] || invalid '--output requires DIRECTORY'
+      output=$2
+      shift 2
+      ;;
+    --ports)
+      [[ $# -ge 2 ]] || invalid '--ports requires 100, 1000, or full'
+      case $2 in
+        100|1000|full) ports=$2 ;;
+        *) invalid '--ports must be 100, 1000, or full' ;;
+      esac
+      shift 2
+      ;;
+    --all-ports)
+      ports='full'
+      shift
+      ;;
+    --profile)
+      [[ $# -ge 2 ]] || invalid '--profile requires quick, standard, or deep'
+      profile=$2
+      shift 2
+      ;;
+    --save-bodies)
+      save_bodies=true
+      shift
+      ;;
+    --scan-resolved-ips)
+      scan_resolved_ips=true
+      shift
+      ;;
+    --api-surface)
+      api_surface=true
+      shift
+      ;;
+    --*)
+      invalid "unknown option: $1"
+      ;;
+    *)
+      [[ $domain_seen != true ]] || invalid 'only one DOMAIN is allowed'
+      domain=${1,,}
+      domain_seen=true
+      shift
+      ;;
+  esac
+done
+
+valid_domain "$domain" || invalid 'DOMAIN must be a valid ASCII DNS name'
+configure_nuclei_profile "$profile" web || invalid '--profile must be quick, standard, or deep'
+configure_nuclei_profile "$profile" api || invalid '--profile must be quick, standard, or deep'
+
+if [[ $yes != true ]]; then
+  printf 'Proceed with bbscan for %s? [y/N] ' "$domain" >&2
+  if ! IFS= read -r confirmation || [[ ! $confirmation =~ ^(y|Y|yes|YES)$ ]]; then
+    invalid 'scan not authorized'
+  fi
+fi
+
+required_commands=(subfinder curl naabu nuclei jq getent sha256sum python3)
+if [[ $api_surface == true ]]; then
+  required_commands+=(katana gau)
+fi
+for required_command in "${required_commands[@]}"; do
+  command -v "$required_command" >/dev/null 2>&1 || invalid "required command not found: $required_command"
+done
+if [[ $api_surface == true ]]; then
+  api_swagger_template=$(api_swagger_template_path)
+  verify_api_swagger_template "$api_swagger_template" || invalid 'required Swagger template is missing or has an unexpected SHA-256'
+fi
+
+record_excluded() {
+  jq -cn --arg host "$1" --arg reason "$2" '{host: $host, reason: $reason}' >>"$excluded_file" || exit 1
+}
+
+base_output=${output:-"${XDG_STATE_HOME:-$HOME/.local/state}/bbscan"}
+umask 077
+mkdir -p "$base_output" || exit 1
+base_output=$(cd "$base_output" && pwd -P) || exit 1
+run_dir=$(mktemp -d "$base_output/run.XXXXXX") || exit 1
+printf 'Run directory: %s\n' "$run_dir"
+printf 'bbscan: port profile: %s\n' "$ports"
+
+raw_file="$run_dir/subfinder-raw.txt"
+excluded_file="$run_dir/excluded-hosts.jsonl"
+dns_file="$run_dir/dns.jsonl"
+subdomains_file="$run_dir/subdomains.txt"
+probe_file="$run_dir/probe-results.jsonl"
+live_file="$run_dir/live-urls.txt"
+metadata_file="$run_dir/metadata.json"
+: >"$excluded_file"
+: >"$dns_file"
+: >"$probe_file"
+: >"$raw_file"
+
+start_time=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+subfinder_version=$(tool_version subfinder -version)
+curl_version=$(tool_version curl --version)
+naabu_version=$(tool_version naabu -version)
+nuclei_version=$(tool_version nuclei -version)
+katana_version='not-requested'
+gau_version='not-requested'
+if [[ $api_surface == true ]]; then
+  katana_version=$(tool_version katana -version)
+  gau_version=$(tool_version gau --version)
+fi
+if ! jq -n \
+  --arg domain "$domain" \
+  --arg start_time "$start_time" \
+  --arg ports "$ports" \
+  --arg profile "$profile" \
+  --argjson save_bodies "$save_bodies" \
+  --argjson scan_resolved_ips "$scan_resolved_ips" \
+  --argjson authorized true \
+  --arg subfinder "$subfinder_version" \
+  --arg curl "$curl_version" \
+  --arg naabu "$naabu_version" \
+  --arg nuclei "$nuclei_version" \
+  --arg katana "$katana_version" \
+  --arg gau "$gau_version" \
+  --argjson api_surface "$api_surface" \
+  '{domain: $domain, start_time: $start_time, ports: $ports, profile: $profile, save_bodies: $save_bodies, scan_resolved_ips: $scan_resolved_ips, authorized: $authorized, versions: {subfinder: $subfinder, curl: $curl, naabu: $naabu, nuclei: $nuclei}, api_surface: {enabled: $api_surface, versions: {katana: $katana, gau: $gau}}}' >"$metadata_file"; then
+  printf 'bbscan: failed to write metadata\n' >&2
+  exit 1
+fi
+
+scan_errors=0
+api_surface_state_json=''
+
+printf '[1/5] Enumerating subdomains\n'
+subfinder -d "$domain" -silent -nc -duc -timeout 10 -max-time 10 -rl 10 -o "$raw_file"
+subfinder_status=$?
+if [[ $subfinder_status -ne 0 ]]; then
+  printf 'bbscan: subfinder failed with exit %s\n' "$subfinder_status" >&2
+  scan_errors=1
+fi
+
+candidate_file="$run_dir/candidates.txt"
+{
+  printf '%s\n' "$domain"
+  cat "$raw_file"
+} | tr '[:upper:]' '[:lower:]' | sed 's/\.$//' | sed '/^$/d' | sort -u >"$candidate_file"
+
+selected_file="$run_dir/selected-hosts.txt"
+: >"$selected_file"
+declare -A vetted_by_host
+while IFS= read -r host; do
+  if [[ $host != "$domain" && $host != *."$domain" ]]; then
+    record_excluded "$host" 'out-of-scope'
+    continue
+  fi
+
+  mapfile -t addresses < <(
+    {
+      getent ahostsv4 "$host" 2>/dev/null || true
+      getent ahostsv6 "$host" 2>/dev/null || true
+    } | awk '{print $1}' | sort -u
+  )
+  if ! jq -cn --arg host "$host" '$ARGS.positional as $addresses | {host: $host, addresses: $addresses}' --args "${addresses[@]}" >>"$dns_file"; then
+    printf 'bbscan: failed to write DNS record for %s\n' "$host" >&2
+    exit 1
+  fi
+  mapfile -t vetted_addresses < <(printf '%s\n' "${addresses[@]}" | vetted_global_addresses)
+  if [[ ${#vetted_addresses[@]} -gt 0 ]]; then
+    vetted_by_host["$host"]=$(IFS=,; printf '%s' "${vetted_addresses[*]}")
+    printf '%s\n' "$host" >>"$selected_file"
+  else
+    record_excluded "$host" 'no-global-address'
+  fi
+done <"$candidate_file"
+sort -u "$selected_file" >"$subdomains_file"
+
+headers_dir="$run_dir/headers"
+mkdir -p "$headers_dir"
+printf '[2/5] Probing HTTP(S) endpoints\n'
+mapfile -t selected_hosts <"$subdomains_file"
+total=$(( ${#selected_hosts[@]} * 2 ))
+completed=0
+accepted_urls_file="$run_dir/accepted-urls.txt"
+: >"$accepted_urls_file"
+
+for host in "${selected_hosts[@]}"; do
+  for scheme in https http; do
+    url="$scheme://$host"
+    if [[ $scheme == https ]]; then port=443; else port=80; fi
+    build_resolve_args "$host" "$port" "${vetted_by_host[$host]}"
+    digest=$(printf '%s' "$url" | sha256sum | awk '{print $1}')
+    headers_relative="headers/$digest.headers"
+    headers_file="$run_dir/$headers_relative"
+    curl_raw=$(curl -q --head --silent --show-error --globoff --disallow-username-in-url --proto '=http,https' --noproxy '*' --connect-timeout 5 --max-time 10 --max-redirs 0 "${resolve_args[@]}" --dump-header "$headers_file" --output /dev/null --write-out '%{json}\n' "$url")
+    curl_status=$?
+    evidence_error=''
+    curl_json=''
+    probe_record=''
+    if ! curl_json=$(jq -ce -s 'if length == 1 and (.[0] | type == "object") then .[0] else error("expected one object") end' <<<"$curl_raw" 2>/dev/null); then
+      evidence_error='malformed-or-non-object-curl-json'
+    elif ! jq -e '(.exitcode | type == "number" and . >= 0 and . <= 255 and . == floor)' >/dev/null <<<"$curl_json"; then
+      evidence_error='invalid-curl-exitcode'
+    elif ! jq -e 'if has("response_code") then (.response_code | type == "number" and . >= 0 and . <= 999 and . == floor) elif has("http_code") then (.http_code | type == "number" and . >= 0 and . <= 999 and . == floor) else false end' >/dev/null <<<"$curl_json"; then
+      evidence_error='invalid-curl-response-code'
+    elif [[ $(jq -r '.exitcode' <<<"$curl_json") -ne $curl_status ]]; then
+      evidence_error='curl-exitcode-mismatch'
+    fi
+    if [[ -n $evidence_error ]]; then
+      printf 'bbscan: probe evidence invalid for %s: %s\n' "$url" "$evidence_error" >&2
+      scan_errors=1
+      probe_record=$(jq -cn --arg url "$url" --arg headers "$headers_relative" --arg raw "$curl_raw" --arg error "$evidence_error" --argjson process_exit "$curl_status" '{url: $url, curl_raw: $raw, curl_process_exit: $process_exit, headers: $headers, evidence_error: $error}')
+    else
+      probe_record=$(jq -cn --arg url "$url" --arg headers "$headers_relative" --argjson curl "$curl_json" --argjson process_exit "$curl_status" '{url: $url, curl: $curl, curl_process_exit: $process_exit, headers: $headers}')
+    fi
+    if [[ -z $probe_record ]] || ! jq -e 'type == "object"' >/dev/null 2>&1 <<<"$probe_record"; then
+      printf 'bbscan: failed to construct probe evidence for %s\n' "$url" >&2
+      scan_errors=1
+    elif ! printf '%s\n' "$probe_record" >>"$probe_file"; then
+      printf 'bbscan: failed to append probe evidence for %s\n' "$url" >&2
+      scan_errors=1
+    elif [[ -z $evidence_error && $curl_status -eq 0 ]] && jq -e '((.curl.response_code // .curl.http_code) == 200 or (.curl.response_code // .curl.http_code) == 301)' >/dev/null <<<"$probe_record"; then
+      if ! printf '%s\n' "$url" >>"$accepted_urls_file"; then
+        printf 'bbscan: failed to record accepted URL %s\n' "$url" >&2
+        scan_errors=1
+      fi
+    fi
+    completed=$((completed + 1))
+    printf '%s/%s\n' "$completed" "$total"
+  done
+done
+sort -u "$accepted_urls_file" >"$live_file"
+
+if [[ $save_bodies == true ]]; then
+  bodies_dir="$run_dir/bodies"
+  mkdir -p "$bodies_dir"
+  while IFS= read -r url; do
+    digest=$(printf '%s' "$url" | sha256sum | awk '{print $1}')
+    host=${url#*://}
+    if [[ $url == https://* ]]; then port=443; else port=80; fi
+    build_resolve_args "$host" "$port" "${vetted_by_host[$host]}"
+    downloaded_body="$bodies_dir/$digest.download"
+    body_file="$bodies_dir/$digest.body"
+    body_temp="$bodies_dir/.$digest.body.tmp"
+    rm -f -- "$downloaded_body" "$body_temp" "$body_file"
+    curl -q --request GET --silent --show-error --globoff --disallow-username-in-url --proto '=http,https' --noproxy '*' --connect-timeout 5 --max-time 10 --max-redirs 0 "${resolve_args[@]}" --range 0-262143 --max-filesize 262144 --output "$downloaded_body" "$url" >/dev/null
+    body_curl_status=$?
+    if [[ $body_curl_status -ne 0 ]]; then
+      printf 'bbscan: body download failed for %s with exit %s\n' "$url" "$body_curl_status" >&2
+      scan_errors=1
+    elif ! head -c 262144 "$downloaded_body" >"$body_temp" || ! mv -f -- "$body_temp" "$body_file"; then
+      printf 'bbscan: failed to publish body evidence for %s\n' "$url" >&2
+      scan_errors=1
+    fi
+    rm -f -- "$downloaded_body" "$body_temp"
+  done <"$live_file"
+fi
+
+port_targets="$run_dir/port-targets.txt"
+open_ports="$run_dir/open-ports.jsonl"
+open_host_ports="$run_dir/open-host-ports.txt"
+excluded_ports="$run_dir/excluded-ports.jsonl"
+: >"$port_targets"
+: >"$open_ports"
+: >"$open_host_ports"
+: >"$excluded_ports"
+
+port_scan='skipped-no-ip-authorization'
+if [[ $scan_resolved_ips == true ]]; then
+  {
+    for host in "${!vetted_by_host[@]}"; do
+      tr ',' '\n' <<<"${vetted_by_host[$host]}"
+    done
+  } | sed '/^$/d' | sort -u >"$port_targets"
+  printf '[3/5] Discovering open TCP ports\n'
+  port_scan='skipped-no-targets'
+  if [[ -s $port_targets ]]; then
+    naabu -l "$port_targets" -top-ports "$ports" -json -silent -nc -rate 100 -timeout 3s -retries 1 -verify -o "$open_ports"
+    naabu_status=$?
+    if [[ $naabu_status -eq 0 ]]; then
+      port_scan='completed'
+    else
+      port_scan='failed'
+      printf 'bbscan: naabu failed with exit %s\n' "$naabu_status" >&2
+      scan_errors=1
+    fi
+  fi
+else
+  printf '[3/5] Discovering open TCP ports (skipped: --scan-resolved-ips not enabled)\n'
+fi
+
+if ! python3 - "$port_targets" "$open_ports" "$open_host_ports" "$excluded_ports" <<'PY'
+import ipaddress
+import json
+import sys
+
+targets_path, results_path, accepted_path, excluded_path = sys.argv[1:]
+with open(targets_path, encoding="utf-8") as targets_file:
+    targets = {line.strip() for line in targets_file if line.strip()}
+
+accepted = set()
+with open(results_path, encoding="utf-8") as results_file, open(
+    excluded_path, "w", encoding="utf-8"
+) as excluded_file:
+    for raw_line in results_file:
+        raw_line = raw_line.rstrip("\n")
+        try:
+            record = json.loads(raw_line)
+        except (json.JSONDecodeError, TypeError):
+            print(
+                json.dumps({"raw": raw_line, "reason": "invalid-json"}, separators=(",", ":")),
+                file=excluded_file,
+            )
+            continue
+        host = (record.get("ip") or record.get("host")) if isinstance(record, dict) else None
+        port = record.get("port") if isinstance(record, dict) else None
+        if (
+            isinstance(host, str)
+            and host in targets
+            and isinstance(port, int)
+            and not isinstance(port, bool)
+            and 1 <= port <= 65535
+        ):
+            accepted.add((host, port))
+        else:
+            print(json.dumps(record, separators=(",", ":")), file=excluded_file)
+
+def target_key(item):
+    host, port = item
+    try:
+        address = ipaddress.ip_address(host)
+        return address.version, int(address), port
+    except ValueError:
+        return 99, host, port
+
+with open(accepted_path, "w", encoding="utf-8") as accepted_file:
+    for host, port in sorted(accepted, key=target_key):
+        if ":" in host:
+            host = f"[{host}]"
+        print(f"{host}:{port}", file=accepted_file)
+PY
+then
+  printf 'bbscan: failed to filter Naabu results\n' >&2
+  scan_errors=1
+fi
+
+nuclei_web_text="$run_dir/nuclei-web.txt"
+nuclei_web_jsonl="$run_dir/nuclei-web.jsonl"
+nuclei_web_errors="$run_dir/nuclei-web-errors.log"
+nuclei_web_database="$run_dir/nuclei-web-report.db"
+nuclei_service_text="$run_dir/nuclei-service.txt"
+nuclei_service_jsonl="$run_dir/nuclei-service.jsonl"
+nuclei_service_errors="$run_dir/nuclei-service-errors.log"
+nuclei_service_database="$run_dir/nuclei-service-report.db"
+for artifact in \
+  "$nuclei_web_text" "$nuclei_web_jsonl" "$nuclei_web_errors" \
+  "$nuclei_service_text" "$nuclei_service_jsonl" "$nuclei_service_errors"; do
+  : >"$artifact"
+done
+if ! mkdir -p "$nuclei_web_database" "$nuclei_service_database"; then
+  printf 'bbscan: failed to create Nuclei report database directories\n' >&2
+  scan_errors=1
+fi
+
+web_scan='skipped'
+printf '[4/5] Scanning HTTP(S) targets with Nuclei\n'
+if [[ -s $live_file ]]; then
+  configure_nuclei_profile "$profile" web
+  nuclei -im list -no-stdin -lna -dr -ni -dut -etags intrusive,fuzzing,ddos,dos -timeout 10 -retries 0 -rl 25 -c 10 -bs 10 -prc 10 -stats -si 5 -nc -duc \
+    -pt http,ssl "${nuclei_profile_args[@]}" -l "$live_file" -o "$nuclei_web_text" -jle "$nuclei_web_jsonl" -elog "$nuclei_web_errors" -rdb "$nuclei_web_database"
+  nuclei_web_status=$?
+  if [[ $nuclei_web_status -eq 0 ]]; then
+    web_scan='completed'
+  else
+    web_scan='failed'
+    scan_errors=1
+    printf 'bbscan: web Nuclei scan failed with exit %s\n' "$nuclei_web_status" >&2
+  fi
+fi
+
+if [[ $scan_resolved_ips == true ]]; then
+  service_scan='skipped-no-targets'
+  printf '[5/5] Scanning discovered network services with Nuclei\n'
+elif [[ $scan_resolved_ips == false ]]; then
+  service_scan='skipped-no-ip-authorization'
+  printf '[5/5] Scanning discovered network services with Nuclei (skipped: --scan-resolved-ips not enabled)\n'
+fi
+if [[ $scan_resolved_ips == true && -s $open_host_ports ]]; then
+  configure_nuclei_profile "$profile" service
+  nuclei -im list -no-stdin -lna -dr -ni -dut -etags intrusive,fuzzing,ddos,dos -timeout 10 -retries 0 -rl 25 -c 10 -bs 10 -prc 10 -stats -si 5 -nc -duc \
+    -pt tcp,ssl "${nuclei_profile_args[@]}" -l "$open_host_ports" -o "$nuclei_service_text" -jle "$nuclei_service_jsonl" -elog "$nuclei_service_errors" -rdb "$nuclei_service_database"
+  nuclei_service_status=$?
+  if [[ $nuclei_service_status -eq 0 ]]; then
+    service_scan='completed'
+  else
+    service_scan='failed'
+    scan_errors=1
+    printf 'bbscan: service Nuclei scan failed with exit %s\n' "$nuclei_service_status" >&2
+  fi
+fi
+
+if [[ $api_surface == true ]]; then
+  printf '[api] Collecting and verifying API route candidates\n'
+  if ! run_api_surface "$domain" "$run_dir" "$live_file" "$api_swagger_template" "$profile"; then
+    scan_errors=1
+  fi
+  if ! api_update_json_file "$metadata_file" "$api_surface_state_json"; then
+    printf 'bbscan: failed to update API metadata\n' >&2
+    scan_errors=1
+  fi
+fi
+
+subdomains_count=$(wc -l <"$subdomains_file")
+probe_attempts_count=$(wc -l <"$probe_file")
+live_urls_count=$(wc -l <"$live_file")
+port_targets_count=$(wc -l <"$port_targets")
+open_ports_count=$(wc -l <"$open_host_ports")
+summary_file="$run_dir/summary.json"
+if ! jq -n \
+  --arg domain "$domain" \
+  --arg profile "$profile" \
+  --argjson subdomains "$subdomains_count" \
+  --argjson probe_attempts "$probe_attempts_count" \
+  --argjson live_urls "$live_urls_count" \
+  --argjson port_targets "$port_targets_count" \
+  --argjson open_ports "$open_ports_count" \
+  --arg port_scan "$port_scan" \
+  --arg web_scan "$web_scan" \
+  --arg service_scan "$service_scan" \
+  --argjson exit_code "$scan_errors" \
+  '{domain: $domain, profile: $profile, subdomains: $subdomains, probe_attempts: $probe_attempts, live_urls: $live_urls, port_targets: $port_targets, open_ports: $open_ports, port_scan: $port_scan, web_scan: $web_scan, service_scan: $service_scan, exit_code: $exit_code}' >"$summary_file"; then
+  printf 'bbscan: failed to write summary\n' >&2
+  exit 1
+fi
+
+if [[ $api_surface == true ]] && ! api_update_json_file "$summary_file" "$api_surface_state_json"; then
+  printf 'bbscan: failed to update API summary\n' >&2
+  scan_errors=1
+  jq '.exit_code = 1' "$summary_file" >"$summary_file.tmp" && mv -f -- "$summary_file.tmp" "$summary_file"
+fi
+
+if [[ $scan_errors -eq 0 ]]; then
+  printf 'bbscan: complete\n'
+else
+  printf 'bbscan: completed with scan errors\n' >&2
+fi
+exit "$scan_errors"
